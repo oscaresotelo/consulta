@@ -1,654 +1,713 @@
-import streamlit as st
+import json
+import os
+import re
 import sqlite3
+from datetime import datetime
 import pandas as pd
-import io
-from datetime import datetime, date
+import streamlit as st
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
 
+# ==========================================
+# CONFIGURACIÓN GENERAL Y BASE DE DATOS
+# ==========================================
 st.set_page_config(
-    page_title="EndoAssistant - Sistema Clínico de Endocrinología",
+    page_title="EndoAssistant - Sistema de Gestión Endocrinológica",
     page_icon="🩺",
     layout="wide",
-    initial_sidebar_state="expanded"
 )
 
-# Custom CSS for polished medical dashboard look
-st.markdown("""
-<style>
-    .main-header {
-        font-size: 2.2rem;
-        color: #1E3A8A;
-        font-weight: 700;
-        margin-bottom: 0.2rem;
-    }
-    .sub-header {
-        font-size: 1.05rem;
-        color: #4B5563;
-        margin-bottom: 1.2rem;
-    }
-    .stMetric {
-        background-color: #F8FAFC;
-        border: 1px solid #E2E8F0;
-        padding: 10px;
-        border-radius: 8px;
-    }
-    .stButton>button {
-        border-radius: 6px;
-        font-weight: 600;
-    }
-</style>
-""", unsafe_allow_html=True)
+DB_PATH = "endo_assistant.db"
 
-DB_NAME = "endocrinologia.db"
 
-def get_db_connection():
-    """Establece conexión con la base de datos SQLite."""
-    conn = sqlite3.connect(DB_NAME, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return conn
+def get_conn():
+    return sqlite3.connect(DB_PATH, check_same_thread=False)
+
 
 def init_db():
-    """Inicializa las tablas necesarias si no existen."""
-    conn = get_db_connection()
-    c = conn.cursor()
-    
-    # Tabla de Pacientes
-    c.execute("""
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        """
         CREATE TABLE IF NOT EXISTS pacientes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            dni TEXT UNIQUE NOT NULL,
-            nombre TEXT NOT NULL,
-            fecha_nacimiento DATE NOT NULL,
-            sexo TEXT NOT NULL,
-            historial_cardiopatia INTEGER DEFAULT 0,
-            fecha_registro TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            codigo TEXT UNIQUE NOT NULL,
+            edad INTEGER,
+            sexo TEXT,
+            diagnostico_principal TEXT,
+            medicacion_actual TEXT,
+            notas_base TEXT,
+            creado_en TEXT
         )
-    """)
-    
-    # Tabla de Consultas / Controles
-    c.execute("""
+        """
+    )
+    cur.execute(
+        """
         CREATE TABLE IF NOT EXISTS consultas (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            paciente_id INTEGER NOT NULL,
-            fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            peso REAL,
-            talla REAL,
-            imc REAL,
-            tsh REAL,
-            t4l REAL,
-            t3 REAL,
-            calcio REAL,
-            albumina REAL,
-            hba1c REAL,
-            creatinina REAL,
-            tfg REAL,
-            dosis_levo_rec REAL,
-            notas TEXT,
-            FOREIGN KEY (paciente_id) REFERENCES pacientes (id)
+            codigo_paciente TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            motivo TEXT,
+            peso_kg REAL,
+            talla_cm REAL,
+            glucemia_mg_dl REAL,
+            insulina_uui_ml REAL,
+            resumen_clinico TEXT,
+            soap_ia TEXT
         )
-    """)
-
-    # Tabla de Nódulos Tiroideos (TI-RADS)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS nodulos_tirads (
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS evaluaciones_tirads (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            paciente_id INTEGER NOT NULL,
-            fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            ubicacion TEXT,
+            codigo_paciente TEXT,
+            fecha TEXT NOT NULL,
             tamano_mm REAL,
-            puntaje_tirads INTEGER,
+            puntos_total INTEGER,
             categoria_tirads TEXT,
-            recomendacion TEXT,
-            FOREIGN KEY (paciente_id) REFERENCES pacientes (id)
+            conducta_sugerida TEXT,
+            detalle_json TEXT
         )
-    """)
-    
+        """
+    )
     conn.commit()
     conn.close()
+
 
 init_db()
 
-def add_paciente(dni, nombre, fecha_nac, sexo, cardiopatia):
-    conn = get_db_connection()
-    c = conn.cursor()
-    try:
-        c.execute("""
-            INSERT INTO pacientes (dni, nombre, fecha_nacimiento, sexo, historial_cardiopatia)
-            VALUES (?, ?, ?, ?, ?)
-        """, (dni, nombre, fecha_nac, sexo, 1 if cardiopatia else 0))
-        conn.commit()
-        last_id = c.lastrowid
-        conn.close()
-        return True, last_id
-    except sqlite3.IntegrityError:
-        conn.close()
-        return False, "El DNI ingresado ya se encuentra registrado."
 
-def get_todos_pacientes():
-    conn = get_db_connection()
-    df = pd.read_sql_query("SELECT * FROM pacientes ORDER BY nombre ASC", conn)
-    conn.close()
-    return df
+# ==========================================
+# ESQUEMAS ESTRUCTURADOS PARA GEMINI
+# ==========================================
+class ParametroLab(BaseModel):
+    analito: str = Field(description="Nombre del estudio (ej. TSH, T4 Libre, HbA1c, Glucemia, Vitamina D)")
+    valor: str = Field(description="Valor numérico obtenido")
+    unidad: str = Field(description="Unidad de medida")
+    rango_referencia: str = Field(description="Rango de referencia del laboratorio si figura")
+    estado: str = Field(description="Normal, Alto, Bajo o No determinable")
 
-def get_paciente_by_id(paciente_id):
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute("SELECT * FROM pacientes WHERE id = ?", (paciente_id,))
-    res = c.fetchone()
-    conn.close()
-    return res
 
-def add_consulta(paciente_id, peso, talla, imc, tsh, t4l, t3, calcio, albumina, hba1c, creatinina, tfg, dosis_levo, notas):
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute("""
-        INSERT INTO consultas 
-        (paciente_id, peso, talla, imc, tsh, t4l, t3, calcio, albumina, hba1c, creatinina, tfg, dosis_levo_rec, notas)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (paciente_id, peso, talla, imc, tsh, t4l, t3, calcio, albumina, hba1c, creatinina, tfg, dosis_levo, notas))
-    conn.commit()
-    conn.close()
+class ResumenLaboratorio(BaseModel):
+    fecha_estudio: str = Field(description="Fecha del análisis o 'No especificada'")
+    parametros: list[ParametroLab]
+    alertas_ejes: list[str] = Field(description="Observaciones sobre relación entre ejes hormonales")
 
-def add_nodulo_tirads(paciente_id, ubicacion, tamano_mm, puntaje, categoria, recomendacion):
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute("""
-        INSERT INTO nodulos_tirads (paciente_id, ubicacion, tamano_mm, puntaje_tirads, categoria_tirads, recomendacion)
-        VALUES (?, ?, ?, ?, ?, ?)
-    """, (paciente_id, ubicacion, tamano_mm, puntaje, categoria, recomendacion))
-    conn.commit()
-    conn.close()
 
-def get_historial_consultas(paciente_id):
-    conn = get_db_connection()
-    df = pd.read_sql_query("""
-        SELECT fecha, peso, talla, imc, tsh, t4l, t3, calcio, albumina, hba1c, creatinina, tfg, dosis_levo_rec as dosis_levo_mcg, notas
-        FROM consultas WHERE paciente_id = ? ORDER BY fecha DESC
-    """, conn, params=(paciente_id,))
-    conn.close()
-    return df
+class SugerenciaTirads(BaseModel):
+    ecogenicidad_idx: int = Field(description="0=Anecogénico, 1=Hiperecogénico/Isoecogénico, 2=Hipoecogénico, 3=Muy hipoecogénico")
+    forma_idx: int = Field(description="0=Más ancho que alto, 1=Más alto que ancho")
+    margenes_idx: int = Field(description="0=Liso, 1=Indefinido, 2=Lobulado e irregular, 3=Extensión extratiroidea")
+    focos_idx: int = Field(description="0=Ninguno/Cola de cometa, 1=Macrocalcificaciones, 2=Calcificaciones periféricas, 3=Focos puntiformes ecogénicos")
+    tamano_mm_detectado: float | None = Field(default=None, description="Tamaño mayor en mm si figura en el informe")
+    justificacion: str = Field(description="Breve justificación basada estrictamente en el informe")
 
-def get_historial_nodulos(paciente_id):
-    conn = get_db_connection()
-    df = pd.read_sql_query("""
-        SELECT fecha, ubicacion, tamano_mm, puntaje_tirads, categoria_tirads, recomendacion
-        FROM nodulos_tirads WHERE paciente_id = ? ORDER BY fecha DESC
-    """, conn, params=(paciente_id,))
-    conn.close()
-    return df
 
-def calcular_edad(fecha_nac):
-    if isinstance(fecha_nac, str):
-        fecha_nac = datetime.strptime(fecha_nac, "%Y-%m-%d").date()
-    today = date.today()
-    return today.year - fecha_nac.year - ((today.month, today.day) < (fecha_nac.month, fecha_nac.day))
+# ==========================================
+# FUNCIONES DE PRIVACIDAD Y CÁLCULO CLÍNICO
+# ==========================================
+def anonimizar_texto(texto: str) -> str:
+    texto = re.sub(r"\b\d{7,8}\b", "[DNI_OCULTO]", texto)
+    texto = re.sub(r"\b[\w\.-]+@[\w\.-]+\.\w{2,4}\b", "[EMAIL_OCULTO]", texto)
+    texto = re.sub(r"\b(?:\+?54)?\s?(?:9)?\s?\d{2,4}[\s-]?\d{6,8}\b", "[TEL_OCULTO]", texto)
+    return texto
 
-def calcular_imc(peso, talla_m):
-    if talla_m > 0:
-        return peso / (talla_m ** 2)
-    return 0.0
 
-def calcular_dosis_levo(peso, edad, tiene_cardiopatia, meta_tsh="Estándar"):
-    """
-    Cálculo de sustitución de Levotiroxina según peso y factores de riesgo.
-    """
-    if tiene_cardiopatia or edad >= 65:
-        # Inicio conservador (12.5 - 25 mcg/día)
-        dosis_teorica = 25.0
-        criterio = "Conservador (Adulto mayor / Riesgo cardiovascular)"
+def obtener_cliente(api_key: str) -> genai.Client:
+    clave = (api_key or "").strip()
+    if not clave:
+        raise ValueError("Ingresá una GEMINI_API_KEY válida en la barra lateral.")
+    return genai.Client(api_key=clave)
+
+
+def calcular_tirads_acr(ecogenicidad_pts: int, forma_pts: int, margenes_pts: int, focos_pts: int, tamano_mm: float | None):
+    total = ecogenicidad_pts + forma_pts + margenes_pts + focos_pts
+    if total == 0:
+        categoria = "TR1 - Benigno"
+        umbral_paaf = None
+        conducta = "No requiere PAAF ni seguimiento ecográfico rutinario por nódulo TR1."
+    elif total <= 2:
+        categoria = "TR2 - No sospechoso"
+        umbral_paaf = None
+        conducta = "No requiere PAAF por criterio ACR TI-RADS."
+    elif total == 3:
+        categoria = "TR3 - Levemente sospechoso"
+        umbral_paaf = 25.0
+        conducta = "Considerar PAAF si el tamaño mayor es >= 25 mm. Seguimiento si >= 15 mm."
+    elif 4 <= total <= 6:
+        categoria = "TR4 - Moderadamente sospechoso"
+        umbral_paaf = 15.0
+        conducta = "Considerar PAAF si el tamaño mayor es >= 15 mm. Seguimiento si >= 10 mm."
     else:
-        # Dosis completa de reemplazo ~1.6 mcg/kg/día
-        factor = 1.6
-        if meta_tsh == "Supresión Tumoral (<0.1 mUI/L)":
-            factor = 1.8 - 2.0
-        elif meta_tsh == "Ajuste Leve":
-            factor = 1.3
-        
-        dosis_teorica = peso * factor
-        criterio = f"Sustitución Completa (~{factor:.1f} mcg/kg/día)"
+        categoria = "TR5 - Altamente sospechoso"
+        umbral_paaf = 10.0
+        conducta = "Considerar PAAF si el tamaño mayor es >= 10 mm. Seguimiento anual si >= 5 mm."
 
-    # Redondeo a dosis comerciales disponibles
-    dosis_comerciales = [25, 50, 75, 88, 100, 112, 125, 137, 150, 175, 200]
-    dosis_ajustada = min(dosis_comerciales, key=lambda x: abs(x - dosis_teorica))
-    
-    return dosis_teorica, dosis_ajustada, criterio
+    paaf_indicada = None
+    if umbral_paaf is not None and tamano_mm is not None and tamano_mm > 0:
+        paaf_indicada = tamano_mm >= umbral_paaf
 
-def calcular_calcio_corregido(calcio_medido, albumina):
-    """Fórmula: Ca Corregido = Ca Medido + 0.8 * (4.0 - Albúmina)"""
-    return calcio_medido + 0.8 * (4.0 - albumina)
+    return total, categoria, umbral_paaf, paaf_indicada, conducta
 
-def calcular_tfg_ckdepi(creatinina, edad, sexo):
-    """Estimación de TFG utilizando la ecuación CKD-EPI (2021)."""
-    if creatinina <= 0 or edad <= 0:
-        return 0.0
-    
-    is_female = 1 if sexo.lower() == "femenino" else 0
-    kappa = 0.7 if is_female else 0.9
-    alpha = -0.241 if is_female else -0.302
-    
-    min_scr = min(creatinina / kappa, 1.0)
-    max_scr = max(creatinina / kappa, 1.0)
-    
-    gender_factor = 1.012 if is_female else 1.0
-    
-    tfg = 142 * (min_scr ** alpha) * (max_scr ** -1.200) * (0.9938 ** edad) * gender_factor
-    return tfg
 
-if 'selected_patient_id' not in st.session_state:
-    st.session_state.selected_patient_id = None
+# ==========================================
+# FUNCIONES DE IA (GEMINI)
+# ==========================================
+def ia_sugerir_tirads(api_key: str, modelo: str, texto_eco: str, archivo_bytes=None, mime_type=None) -> SugerenciaTirads:
+    client = obtener_cliente(api_key)
+    contenidos = []
+    if archivo_bytes and mime_type:
+        contenidos.append(types.Part.from_bytes(data=archivo_bytes, mime_type=mime_type))
 
-st.sidebar.title("🩺 EndoAssistant")
-st.sidebar.caption("Sistema de Gestión Endocrinológica")
+    prompt = (
+        "Analizá este informe de ecografía tiroidea (ignorando datos filiatorios del paciente) "
+        "y devolvé los índices correspondientes a ACR TI-RADS para el nódulo principal.\n"
+        "- ecogenicidad_idx: 0=Anecogénico, 1=Hiperecogénico/Isoecogénico, 2=Hipoecogénico, 3=Muy hipoecogénico\n"
+        "- forma_idx: 0=Más ancho que alto, 1=Más alto que ancho\n"
+        "- margenes_idx: 0=Liso, 1=Indefinido, 2=Lobulado e irregular, 3=Extensión extratiroidea\n"
+        "- focos_idx: 0=Ninguno/Cola de cometa, 1=Macrocalcificaciones, 2=Calcificaciones periféricas, 3=Focos puntiformes ecogénicos"
+    )
+    if texto_eco.strip():
+        prompt += f"\n\nTexto del informe:\n{anonimizar_texto(texto_eco)}"
 
-menu = st.sidebar.radio(
-    "Navegación",
-    [
-        "🔍 Búsqueda y Ficha de Paciente",
-        "📝 Nuevo Paciente / Nueva Consulta",
-        "💊 Calculadora Endocrina",
-        "🔬 Evaluación TI-RADS Tiroidea",
-        "📁 Importar / Exportar Datos"
-    ]
-)
+    contenidos.append(prompt)
+    resp = client.models.generate_content(
+        model=modelo,
+        contents=contenidos,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=SugerenciaTirads,
+            temperature=0.1,
+        ),
+    )
+    return SugerenciaTirads.model_validate_json(resp.text)
 
-# Patient Active Context Box in Sidebar
-if st.session_state.selected_patient_id:
-    p_act = get_paciente_by_id(st.session_state.selected_patient_id)
-    if p_act:
-        edad_act = calcular_edad(p_act['fecha_nacimiento'])
-        st.sidebar.markdown("---")
-        st.sidebar.markdown(f"**👤 Paciente Seleccionado:**")
-        st.sidebar.markdown(f"**{p_act['nombre']}**")
-        st.sidebar.markdown(f"• **DNI:** {p_act['dni']}")
-        st.sidebar.markdown(f"• **Edad:** {edad_act} años | **Sexo:** {p_act['sexo']}")
-        if st.sidebar.button("Cambiar / Desseleccionar", use_container_width=True):
-            st.session_state.selected_patient_id = None
-            st.rerun()
 
-if menu == "🔍 Búsqueda y Ficha de Paciente":
-    st.markdown('<div class="main-header">Búsqueda y Ficha Clínica del Paciente</div>', unsafe_allow_html=True)
-    st.markdown('<div class="sub-header">Consulte la historia clínica, controles anteriores y evolución de nódulos.</div>', unsafe_allow_html=True)
+def ia_generar_soap(api_key: str, modelo: str, contexto: str) -> str:
+    client = obtener_cliente(api_key)
+    prompt = (
+        "Actuás como asistente clínico especializado en endocrinología para un médico especialista. "
+        "Con estos datos anonimizados, redactá:\n"
+        "1. **Evolución SOAP** (Subjetivo, Objetivo, Análisis, Plan).\n"
+        "2. **Puntos a verificar** (adherencia, horarios, interacciones, estudios pendientes).\n"
+        "3. **Indicaciones claras para el paciente**.\n\n"
+        f"Datos clínicos:\n{anonimizar_texto(contexto)}"
+    )
+    resp = client.models.generate_content(
+        model=modelo,
+        contents=prompt,
+        config=types.GenerateContentConfig(temperature=0.2),
+    )
+    return resp.text
 
-    df_pacientes = get_todos_pacientes()
-    
-    if df_pacientes.empty:
-        st.info("No hay pacientes registrados en el sistema. Vaya a 'Nuevo Paciente / Nueva Consulta' para comenzar.")
+
+def ia_leer_laboratorio(api_key: str, modelo: str, archivo_bytes: bytes, mime_type: str) -> ResumenLaboratorio:
+    client = obtener_cliente(api_key)
+    resp = client.models.generate_content(
+        model=modelo,
+        contents=[
+            types.Part.from_bytes(data=archivo_bytes, mime_type=mime_type),
+            "Extraé los analitos, valores, unidades, rangos de referencia y estado de este estudio "
+            "(omitiendo datos personales del paciente), y listá alertas de ejes hormonales.",
+        ],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=ResumenLaboratorio,
+            temperature=0.1,
+        ),
+    )
+    return ResumenLaboratorio.model_validate_json(resp.text)
+
+
+# ==========================================
+# BARRA LATERAL Y NAVEGACIÓN PRINCIPAL
+# ==========================================
+with st.sidebar:
+    st.markdown("## 🩺 EndoAssistant")
+    st.caption("Sistema de Gestión Endocrinológica")
+    st.divider()
+
+    seccion = st.radio(
+        "Navegación",
+        [
+            "🔍 Búsqueda y Ficha de Paciente",
+            "📝 Nuevo Paciente / Nueva Consulta",
+            "💊 Calculadora Endocrina",
+            "🔬 Evaluación TI-RADS Tiroidea",
+            "📁 Importar / Exportar Datos",
+        ],
+        label_visibility="visible",
+    )
+
+    st.divider()
+    st.markdown("### 🤖 Configuración IA (Gemini)")
+    api_key = st.text_input(
+        "Gemini API Key",
+        value=os.environ.get("GEMINI_API_KEY", ""),
+        type="password",
+        help="Obtenela gratis en Google AI Studio o configurá GEMINI_API_KEY en tu entorno",
+    )
+    modelo_ia = st.selectbox(
+        "Modelo",
+        ["gemini-2.5-flash", "gemini-2.5-flash-lite"],
+        index=0,
+    )
+    st.caption("🔒 Recordá usar códigos internos y no subir datos filiatorios sensibles.")
+
+
+# ==========================================
+# 1. BÚSQUEDA Y FICHA DE PACIENTE
+# ==========================================
+if seccion == "🔍 Búsqueda y Ficha de Paciente":
+    st.title("🔍 Búsqueda y Ficha de Paciente")
+
+    conn = get_conn()
+    df_pac = pd.read_sql_query("SELECT * FROM pacientes ORDER BY id DESC", conn)
+    conn.close()
+
+    if df_pac.empty:
+        st.info("Todavía no hay pacientes cargados. Podés crear uno en **Nuevo Paciente / Nueva Consulta**.")
     else:
-        search_query = st.text_input("🔎 Buscar por DNI o Nombre:", "")
-        
-        if search_query:
-            df_filtered = df_pacientes[
-                df_pacientes['nombre'].str.contains(search_query, case=False) |
-                df_pacientes['dni'].str.contains(search_query, case=False)
-            ]
-        else:
-            df_filtered = df_pacientes
-
-        st.dataframe(df_filtered[['dni', 'nombre', 'fecha_nacimiento', 'sexo']], use_container_width=True)
-
-        patient_options = {row['id']: f"{row['nombre']} (DNI: {row['dni']})" for _, row in df_filtered.iterrows()}
-        
-        if patient_options:
-            selected_id = st.selectbox(
-                "Seleccionar paciente para ver ficha completa:",
-                options=list(patient_options.keys()),
-                format_func=lambda x: patient_options[x]
+        filtro = st.text_input("Buscar por código o diagnóstico", placeholder="Ej: PAC-001 o Hipotiroidismo")
+        if filtro.strip():
+            mask = (
+                df_pac["codigo"].astype(str).str.contains(filtro, case=False, na=False)
+                | df_pac["diagnostico_principal"].astype(str).str.contains(filtro, case=False, na=False)
             )
-            
-            if st.button("Abrir Ficha Clínica"):
-                st.session_state.selected_patient_id = selected_id
-                st.rerun()
-
-    # If a patient is selected, display complete clinical record
-    if st.session_state.selected_patient_id:
-        st.markdown("---")
-        p_act = get_paciente_by_id(st.session_state.selected_patient_id)
-        edad = calcular_edad(p_act['fecha_nacimiento'])
-        
-        st.subheader(f"📋 Ficha Clínica: {p_act['nombre']}")
-        
-        col_inf1, col_inf2, col_inf3, col_inf4 = st.columns(4)
-        col_inf1.metric("DNI", p_act['dni'])
-        col_inf2.metric("Edad", f"{edad} años")
-        col_inf3.metric("Sexo Biológico", p_act['sexo'])
-        col_inf4.metric("Riesgo Cardiovascular", "Sí" if p_act['historial_cardiopatia'] else "No")
-
-        tab_consultas, tab_nodulos = st.tabs(["📊 Historial de Consultas y Laboratorios", "🔬 Historial Ecográfico (TI-RADS)"])
-        
-        with tab_consultas:
-            df_c = get_historial_consultas(p_act['id'])
-            if not df_c.empty:
-                st.dataframe(df_c, use_container_width=True)
-            else:
-                st.info("El paciente aún no registra consultas guardadas.")
-
-        with tab_nodulos:
-            df_n = get_historial_nodulos(p_act['id'])
-            if not df_n.empty:
-                st.dataframe(df_n, use_container_width=True)
-            else:
-                st.info("El paciente no registra evaluaciones de nódulos tiroideos.")
-
-elif menu == "📝 Nuevo Paciente / Nueva Consulta":
-    st.markdown('<div class="main-header">Registro Clínico</div>', unsafe_allow_html=True)
-    st.markdown('<div class="sub-header">Dé de alta un nuevo paciente o agregue un control de laboratorio a un paciente existente.</div>', unsafe_allow_html=True)
-
-    tab_nuevo_p, tab_nueva_c = st.tabs(["👤 Alta de Nuevo Paciente", "🩺 Registrar Nueva Consulta / Control"])
-
-    with tab_nuevo_p:
-        with st.form("form_nuevo_paciente", clear_on_submit=True):
-            st.subheader("Datos Demográficos")
-            col1, col2 = st.columns(2)
-            with col1:
-                dni = st.text_input("DNI / Documento Identificador *")
-                nombre = st.text_input("Nombre Completo *")
-                fecha_nac = st.date_input("Fecha de Nacimiento *", value=date(1985, 1, 1), min_value=date(1920, 1, 1))
-            with col2:
-                sexo = st.selectbox("Sexo Biológico *", ["Femenino", "Masculino"])
-                cardiopatia = st.checkbox("Antecedente de Cardiopatía Isquémica / Arritmias / >65 años")
-
-            btn_save_p = st.form_submit_button("Guardar Paciente")
-            
-            if btn_save_p:
-                if not dni or not nombre:
-                    st.error("Por favor complete los campos obligatorios (*).")
-                else:
-                    success, res = add_paciente(dni, nombre, fecha_nac.strftime("%Y-%m-%d"), sexo, cardiopatia)
-                    if success:
-                        st.success(f"Paciente {nombre} creado correctamente.")
-                        st.session_state.selected_patient_id = res
-                        st.rerun()
-                    else:
-                        st.error(res)
-
-    with tab_nueva_c:
-        if not st.session_state.selected_patient_id:
-            st.warning("⚠️ Primero debe seleccionar o registrar un paciente para agregar una consulta.")
+            df_filtrado = df_pac[mask]
         else:
-            p_act = get_paciente_by_id(st.session_state.selected_patient_id)
-            st.info(f"Registrando consulta para: **{p_act['nombre']}** (DNI: {p_act['dni']})")
+            df_filtrado = df_pac
 
-            with st.form("form_nueva_consulta", clear_on_submit=True):
-                st.subheader("1. Antropometría")
-                col_a1, col_a2 = st.columns(2)
-                with col_a1:
-                    peso = st.number_input("Peso (kg)", min_value=0.0, value=70.0, step=0.1)
-                with col_a2:
-                    talla = st.number_input("Talla (m)", min_value=0.0, value=1.65, step=0.01)
+        st.dataframe(df_filtrado[["codigo", "edad", "sexo", "diagnostico_principal", "medicacion_actual", "creado_en"]], use_container_width=True)
 
-                st.subheader("2. Perfil Tiroideo y Calcio")
-                col_b1, col_b2, col_b3, col_b4 = st.columns(4)
-                with col_b1:
-                    tsh = st.number_input("TSH (mUI/L)", min_value=0.0, value=2.5, step=0.1)
-                with col_b2:
-                    t4l = st.number_input("T4 Libre (ng/dL)", min_value=0.0, value=1.2, step=0.05)
-                with col_b3:
-                    t3 = st.number_input("T3 Total (ng/dL)", min_value=0.0, value=100.0, step=1.0)
-                with col_b4:
-                    calcio = st.number_input("Calcio Sérico (mg/dL)", min_value=0.0, value=9.2, step=0.1)
+        codigos = df_filtrado["codigo"].tolist()
+        if codigos:
+            sel_codigo = st.selectbox("Seleccionar ficha de paciente", codigos)
+            pac_row = df_pac[df_pac["codigo"] == sel_codigo].iloc[0]
 
-                st.subheader("3. Función Renal y Metabolismo")
-                col_c1, col_c2, col_c3 = st.columns(3)
-                with col_c1:
-                    albumina = st.number_input("Albúmina (g/dL)", min_value=0.0, value=4.0, step=0.1)
-                with col_c2:
-                    hba1c = st.number_input("HbA1c (%)", min_value=0.0, value=5.6, step=0.1)
-                with col_c3:
-                    creatinina = st.number_input("Creatinina (mg/dL)", min_value=0.0, value=0.9, step=0.05)
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Código", pac_row["codigo"])
+            c2.metric("Edad / Sexo", f"{pac_row['edad']} años · {pac_row['sexo']}")
+            c3.metric("Diagnóstico principal", pac_row["diagnostico_principal"] or "Sin registrar")
 
-                dosis_levo = st.number_input("Dosis Levotiroxina Actual/Prescripta (mcg/día)", min_value=0.0, value=0.0, step=12.5)
-                notas = st.text_area("Observaciones Clínicas / Indicaciones", "")
+            st.markdown(f"**Medicación actual:** {pac_row['medicacion_actual'] or 'No especificada'}")
+            st.markdown(f"**Notas base:** {pac_row['notas_base'] or 'Sin notas'}")
 
-                btn_save_c = st.form_submit_button("Guardar Consulta")
+            conn = get_conn()
+            df_cons = pd.read_sql_query(
+                "SELECT * FROM consultas WHERE codigo_paciente = ? ORDER BY id DESC",
+                conn,
+                params=(sel_codigo,),
+            )
+            df_tir = pd.read_sql_query(
+                "SELECT * FROM evaluaciones_tirads WHERE codigo_paciente = ? ORDER BY id DESC",
+                conn,
+                params=(sel_codigo,),
+            )
+            conn.close()
 
-                if btn_save_c:
-                    imc_calc = calcular_imc(peso, talla)
-                    edad_p = calcular_edad(p_act['fecha_nacimiento'])
-                    tfg_calc = calcular_tfg_ckdepi(creatinina, edad_p, p_act['sexo'])
-                    
-                    add_consulta(
-                        p_act['id'], peso, talla, imc_calc, tsh, t4l, t3, 
-                        calcio, albumina, hba1c, creatinina, tfg_calc, dosis_levo, notas
-                    )
-                    st.success("Consulta guardada exitosamente en el historial del paciente.")
-
-elif menu == "💊 Calculadora Endocrina":
-    st.markdown('<div class="main-header">Calculadoras Clínico-Endocrinas</div>', unsafe_allow_html=True)
-    st.markdown('<div class="sub-header">Herramientas de ajuste de Levotiroxina, corrección de Calcio y estimación de TFG.</div>', unsafe_allow_html=True)
-
-    # Defaults
-    peso_c = 70.0
-    edad_c = 45
-    sexo_c = "Femenino"
-    cardio_c = False
-
-    if st.session_state.selected_patient_id:
-        p_act = get_paciente_by_id(st.session_state.selected_patient_id)
-        edad_c = calcular_edad(p_act['fecha_nacimiento'])
-        sexo_c = p_act['sexo']
-        cardio_c = bool(p_act['historial_cardiopatia'])
-        st.info(f"Cargando parámetros para: **{p_act['nombre']}** | Edad: {edad_c} años | Sexo: {sexo_c}")
-
-    col_calc1, col_calc2 = st.columns(2)
-
-    with col_calc1:
-        st.subheader("1. Ajuste de Dosis de Levotiroxina")
-        peso_input = st.number_input("Peso Corporal del Paciente (kg)", min_value=10.0, value=peso_c, step=0.5)
-        edad_input = st.number_input("Edad del Paciente", min_value=1, value=edad_c)
-        meta_tsh = st.selectbox("Meta TSH", ["Estándar (0.4 - 4.0 mUI/L)", "Supresión Tumoral (<0.1 mUI/L)", "Ajuste Leve"])
-        cardio_input = st.checkbox("Riesgo Cardiovascular o Adulto Mayor (>65 años)", value=cardio_c)
-
-        teorica, comercial, criterio = calcular_dosis_levo(peso_input, edad_input, cardio_input, meta_tsh)
-
-        st.markdown("---")
-        st.write(f"**Criterio Clínico:** {criterio}")
-        st.write(f"**Dosis exacta teórica:** `{teorica:.1f} mcg/día`")
-        st.metric("Dosis Comercial Recomendada", f"{comercial} mcg/día")
-
-    with col_calc2:
-        st.subheader("2. Calcio Corregido por Albúmina")
-        ca_med = st.number_input("Calcio Total Sérico (mg/dL)", min_value=0.0, value=8.4, step=0.1)
-        alb_med = st.number_input("Albúmina Sérica (g/dL)", min_value=0.0, value=3.2, step=0.1)
-
-        ca_corr = calcular_calcio_corregido(ca_med, alb_med)
-        st.metric("Calcio Corregido", f"{ca_corr:.2f} mg/dL")
-
-        if ca_corr < 8.5:
-            st.warning("⚠️ Hipocalcemia (Corregido < 8.5 mg/dL). Evaluar PTH / Vitamina D.")
-        elif ca_corr > 10.5:
-            st.error("🚨 Hipercalcemia (Corregido > 10.5 mg/dL). Evaluar Hiperparatiroidismo Primario.")
-        else:
-            st.success("✅ Calcio corregido en rango normal (8.5 - 10.5 mg/dL).")
-
-        st.markdown("---")
-        st.subheader("3. Estimación de TFG (CKD-EPI 2021)")
-        cr_med = st.number_input("Creatinina Sérica (mg/dL)", min_value=0.0, value=1.0, step=0.05)
-        
-        tfg_val = calcular_tfg_ckdepi(cr_med, edad_input, sexo_c)
-        st.metric("Tasa de Filtrado Glomerular (TFG)", f"{tfg_val:.1f} mL/min/1.73m²")
-
-elif menu == "🔬 Evaluación TI-RADS Tiroidea":
-    st.markdown('<div class="main-header">Estratificación TI-RADS Tiroidea (ACR)</div>', unsafe_allow_html=True)
-    st.markdown('<div class="sub-header">Evaluación de riesgo e indicación de BAPAF (Punción-Aspiración con Aguja Fina) según el American College of Radiology.</div>', unsafe_allow_html=True)
-
-    if st.session_state.selected_patient_id:
-        p_act = get_paciente_by_id(st.session_state.selected_patient_id)
-        st.info(f"Evaluando nódulo para: **{p_act['nombre']}** (DNI: {p_act['dni']})")
-
-    col_t1, col_t2 = st.columns([1, 1])
-
-    with col_t1:
-        st.subheader("Criterios Ultrasonográficos")
-        
-        ubicacion = st.text_input("Ubicación del Nódulo (ej. Lóbulo Derecho, Istmo)", "Lóbulo Derecho")
-        tamano_mm = st.number_input("Tamaño Máximo del Nódulo (en mm)", min_value=1.0, value=12.0, step=1.0)
-
-        # 1. Composición
-        comp = st.radio("1. Composición", [
-            ("Quístico / Casi completamente quístico", 0),
-            ("Espongiforme", 0),
-            ("Mixto quístico y sólido", 1),
-            ("Sólido / Casi completamente sólido", 2)
-        ], format_func=lambda x: f"{x[0]} (+{x[1]} pts)")
-
-        # 2. Ecogenicidad
-        eco = st.radio("2. Ecogenicidad", [
-            ("Anecogénico", 0),
-            ("Hiperecogénico o Isoecogénico", 1),
-            ("Hipoecogénico", 2),
-            ("Muy hipoecogénico", 3)
-        ], format_func=lambda x: f"{x[0]} (+{x[1]} pts)")
-
-        # 3. Forma
-        forma = st.radio("3. Forma", [
-            ("Más ancho que alto", 0),
-            ("Más alto que ancho", 3)
-        ], format_func=lambda x: f"{x[0]} (+{x[1]} pts)")
-
-        # 4. Márgenes
-        margen = st.radio("4. Márgenes", [
-            ("Liso", 0),
-            ("Indefinido", 0),
-            ("Lobulado e irregular", 2),
-            ("Extensión extratiroidea", 3)
-        ], format_func=lambda x: f"{x[0]} (+{x[1]} pts)")
-
-        # 5. Focos Ecogénicos
-        st.write("5. Focos Ecogénicos")
-        f_ninguno = st.checkbox("Ninguno / Cola de cometa (+0 pts)", value=True)
-        f_macro = st.checkbox("Macrocalcificaciones (+1 pt)")
-        f_periferico = st.checkbox("Calcificaciones periféricas en cáscara (+2 pts)")
-        f_punteado = st.checkbox("Focos ecogénicos punteados / Microcalcificaciones (+3 pts)")
-
-    with col_t2:
-        st.subheader("Resultado de la Clasificación")
-
-        # Total points calculation
-        puntos = comp[1] + eco[1] + forma[1] + margen[1]
-        if not f_ninguno:
-            if f_macro: puntos += 1
-            if f_periferico: puntos += 2
-            if f_punteado: puntos += 3
-
-        st.metric("Puntaje Total ACR TI-RADS", f"{puntos} Puntos")
-
-        # Categorization logic
-        if puntos == 0:
-            cat = "TR1 - Benigno"
-            riesgo = "< 2%"
-            rec = "No requiere PAA (Biopsia)."
-        elif puntos == 2:
-            cat = "TR2 - No Sospechoso"
-            riesgo = "< 2%"
-            rec = "No requiere PAA."
-        elif puntos == 3:
-            cat = "TR3 - Levemente Sospechoso"
-            riesgo = "~ 5%"
-            if tamano_mm >= 25:
-                rec = "⚠️ Indicar PAA (Nódulo ≥ 25 mm)."
-            elif tamano_mm >= 15:
-                rec = "🔄 Seguimiento ecográfico recomendado (Nódulo ≥ 15 mm)."
+            st.subheader("Historial de Consultas")
+            if df_cons.empty:
+                st.caption("Sin consultas registradas para este código.")
             else:
-                rec = "✅ Sin indicación de PAA o seguimiento inmediato (<15 mm)."
-        elif 4 <= puntos <= 6:
-            cat = "TR4 - Moderadamente Sospechoso"
-            riesgo = "5% - 20%"
-            if tamano_mm >= 15:
-                rec = "🚨 Indicar PAA (Nódulo ≥ 15 mm)."
-            elif tamano_mm >= 10:
-                rec = "🔄 Seguimiento ecográfico recomendado (Nódulo ≥ 10 mm)."
-            else:
-                rec = "✅ Sin indicación de PAA o seguimiento inmediato (<10 mm)."
-        else:
-            cat = "TR5 - Altamente Sospechoso"
-            riesgo = "> 20%"
-            if tamano_mm >= 10:
-                rec = "🚨 Indicar PAA (Nódulo ≥ 10 mm)."
-            elif tamano_mm >= 5:
-                rec = "🔄 Seguimiento ecográfico recomendado (Nódulo ≥ 5 mm)."
-            else:
-                rec = "✅ Control ecográfico periódico (<5 mm)."
+                for _, r in df_cons.iterrows():
+                    with st.expander(f"Consulta #{r['id']} — {r['fecha']} ({r['motivo']})"):
+                        st.write(f"**IMC:** {round(r['peso_kg'] / ((r['talla_cm']/100)**2), 1) if r['talla_cm'] else 'N/A'} kg/m²")
+                        st.write(r["resumen_clinico"])
+                        if r["soap_ia"]:
+                            st.divider()
+                            st.markdown("**Borrador SOAP (IA):**")
+                            st.markdown(r["soap_ia"])
 
-        st.markdown(f"### Categoria: **{cat}**")
-        st.write(f"**Riesgo de malignidad:** {riesgo}")
-        st.info(f"**Indicación Clínica:** {rec}")
+            st.subheader("Evaluaciones TI-RADS Registradas")
+            if df_tir.empty:
+                st.caption("Sin evaluaciones TI-RADS registradas para este código.")
+            else:
+                st.dataframe(df_tir[["id", "fecha", "tamano_mm", "puntos_total", "categoria_tirads", "conducta_sugerida"]], use_container_width=True)
 
-        if st.session_state.selected_patient_id:
-            if st.button("💾 Guardar Evaluación TI-RADS en la Ficha del Paciente"):
-                add_nodulo_tirads(
-                    st.session_state.selected_patient_id,
-                    ubicacion,
-                    tamano_mm,
-                    puntos,
-                    cat,
-                    rec
+
+# ==========================================
+# 2. NUEVO PACIENTE / NUEVA CONSULTA
+# ==========================================
+elif seccion == "📝 Nuevo Paciente / Nueva Consulta":
+    st.title("📝 Nuevo Paciente / Nueva Consulta")
+
+    tab_alta, tab_cons, tab_lab = st.tabs([
+        "👤 Registrar / Actualizar Paciente",
+        "🩺 Nueva Consulta + Asistente SOAP (IA)",
+        "🧪 Lector de Laboratorios (IA)",
+    ])
+
+    with tab_alta:
+        with st.form("form_paciente"):
+            c1, c2, c3 = st.columns(3)
+            codigo = c1.text_input("Código interno (anonimizado)", value="PAC-001")
+            edad = c2.number_input("Edad", min_value=0, max_value=120, value=40)
+            sexo = c3.selectbox("Sexo biológico", ["Femenino", "Masculino", "Otro"])
+
+            diag = st.text_input("Diagnóstico principal", placeholder="Ej: Hipotiroidismo primario / DM2")
+            meds = st.text_area("Medicación actual y dosis", height=80, placeholder="Ej: Levotiroxina 75 mcg/día en ayunas")
+            notas = st.text_area("Antecedentes relevantes", height=80)
+
+            if st.form_submit_button("Guardar Paciente", type="primary"):
+                conn = get_conn()
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    INSERT INTO pacientes (codigo, edad, sexo, diagnostico_principal, medicacion_actual, notas_base, creado_en)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(codigo) DO UPDATE SET
+                        edad=excluded.edad,
+                        sexo=excluded.sexo,
+                        diagnostico_principal=excluded.diagnostico_principal,
+                        medicacion_actual=excluded.medicacion_actual,
+                        notas_base=excluded.notas_base
+                    """,
+                    (codigo.strip(), edad, sexo, diag.strip(), meds.strip(), notas.strip(), datetime.now().strftime("%Y-%m-%d %H:%M")),
                 )
-                st.success("Evaluación de nódulo tiroideo guardada en el historial.")
+                conn.commit()
+                conn.close()
+                st.success(f"Paciente `{codigo}` guardado correctamente.")
 
-elif menu == "📁 Importar / Exportar Datos":
-    st.markdown('<div class="main-header">Gestión de Datos</div>', unsafe_allow_html=True)
-    st.markdown('<div class="sub-header">Carga masiva de pacientes desde planillas Excel/CSV o exportación completa de la base de datos.</div>', unsafe_allow_html=True)
-
-    tab_imp, tab_exp = st.tabs(["📥 Importación Masiva (CSV / Excel)", "📤 Exportar Base de Datos"])
-
-    with tab_imp:
-        file_up = st.file_uploader("Seleccione un archivo CSV o Excel", type=["csv", "xlsx"])
-        if file_up:
-            try:
-                if file_up.name.endswith(".csv"):
-                    df_imp = pd.read_csv(file_up)
-                else:
-                    df_imp = pd.read_excel(file_up)
-
-                st.write("Vista previa del archivo:")
-                st.dataframe(df_imp.head())
-
-                req_cols = ["dni", "nombre", "fecha_nacimiento", "sexo"]
-                missing = [c for c in req_cols if c not in df_imp.columns]
-
-                if missing:
-                    st.error(f"Faltan columnas requeridas en el archivo: {missing}")
-                else:
-                    if st.button("Confirmar e Importar Pacientes"):
-                        conn = get_db_connection()
-                        c = conn.cursor()
-                        exitos = 0
-                        fallos = 0
-
-                        for _, r in df_imp.iterrows():
-                            try:
-                                c.execute("""
-                                    INSERT INTO pacientes (dni, nombre, fecha_nacimiento, sexo)
-                                    VALUES (?, ?, ?, ?)
-                                """, (str(r['dni']), str(r['nombre']), str(r['fecha_nacimiento']), str(r['sexo'])))
-                                exitos += 1
-                            except Exception:
-                                fallos += 1
-
-                        conn.commit()
-                        conn.close()
-                        st.success(f"Proceso finalizado. {exitos} pacientes importados con éxito. ({fallos} omitidos por DNI duplicado).")
-
-            except Exception as e:
-                st.error(f"Error al leer el archivo: {e}")
-
-    with tab_exp:
-        st.subheader("Exportar Tablas a Excel")
-        conn = get_db_connection()
-        
-        df_p = pd.read_sql_query("SELECT * FROM pacientes", conn)
-        df_c = pd.read_sql_query("SELECT * FROM consultas", conn)
-        df_n = pd.read_sql_query("SELECT * FROM nodulos_tirads", conn)
+    with tab_cons:
+        conn = get_conn()
+        codigos_db = [r[0] for r in conn.execute("SELECT codigo FROM pacientes ORDER BY codigo").fetchall()]
         conn.close()
 
-        buffer = io.BytesIO()
-        with pd.ExcelWriter(buffer, engine='openpyxl') as writer:
-            df_p.to_excel(writer, sheet_name='Pacientes', index=False)
-            df_c.to_excel(writer, sheet_name='Consultas', index=False)
-            df_n.to_excel(writer, sheet_name='Nodulos_TIRADS', index=False)
+        col_izq, col_der = st.columns([1, 1])
 
-        st.download_button(
-            label="💾 Descargar Base de Datos Completa (Excel)",
-            data=buffer.getvalue(),
-            file_name=f"Base_Datos_Endocrinologia_{date.today()}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        with col_izq:
+            cod_cons = st.selectbox("Código de paciente", codigos_db if codigos_db else ["PAC-001"])
+            motivo = st.selectbox(
+                "Motivo de consulta",
+                ["Control tiroideo", "Diabetes / Glucemia", "Obesidad / Síndrome metabólico", "Nódulo tiroideo", "Suprarrenal / Hipófisis", "Otro"],
+            )
+            a1, a2 = st.columns(2)
+            peso = a1.number_input("Peso (kg)", min_value=1.0, max_value=300.0, value=70.0, step=0.5)
+            talla = a2.number_input("Talla (cm)", min_value=50.0, max_value=230.0, value=165.0, step=1.0)
+
+            b1, b2 = st.columns(2)
+            gluc = b1.number_input("Glucemia ayunas (mg/dL)", min_value=0.0, max_value=600.0, value=0.0, step=1.0)
+            ins = b2.number_input("Insulina basal (µUI/mL)", min_value=0.0, max_value=200.0, value=0.0, step=0.5)
+
+            resumen = st.text_area("Evolución, síntomas, laboratorios recientes y plan", height=160)
+
+            c_btn1, c_btn2 = st.columns(2)
+            guardar_solo = c_btn1.button("Guardar Consulta", use_container_width=True)
+            generar_soap = c_btn2.button("Generar SOAP con IA y Guardar", type="primary", use_container_width=True)
+
+        with col_der:
+            st.subheader("Salida del Asistente Clínico (IA)")
+            soap_texto = ""
+            if generar_soap:
+                if not resumen.strip():
+                    st.warning("Completá la evolución o datos clínicos antes de consultar a la IA.")
+                else:
+                    imc_val = peso / ((talla / 100) ** 2)
+                    homa_val = (gluc * ins) / 405 if (gluc > 0 and ins > 0) else None
+                    ctx = (
+                        f"Paciente: {cod_cons} | Motivo: {motivo}\n"
+                        f"Peso: {peso} kg | Talla: {talla} cm | IMC: {imc_val:.2f} kg/m²\n"
+                        f"Glucemia: {gluc} mg/dL | Insulina: {ins} µUI/mL"
+                        + (f" | HOMA-IR: {homa_val:.2f}" if homa_val else "")
+                        + f"\nNotas: {resumen}"
+                    )
+                    with st.spinner("Generando evolución SOAP..."):
+                        try:
+                            soap_texto = ia_generar_soap(api_key, modelo_ia, ctx)
+                            st.session_state["ultimo_soap"] = soap_texto
+                            guardar_solo = True
+                        except Exception as e:
+                            st.error(f"Error en IA: {e}")
+
+            if "ultimo_soap" in st.session_state and st.session_state["ultimo_soap"]:
+                st.markdown(st.session_state["ultimo_soap"])
+
+            if guardar_solo:
+                conn = get_conn()
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    INSERT INTO consultas (codigo_paciente, fecha, motivo, peso_kg, talla_cm, glucemia_mg_dl, insulina_uui_ml, resumen_clinico, soap_ia)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cod_cons,
+                        datetime.now().strftime("%Y-%m-%d %H:%M"),
+                        motivo,
+                        peso,
+                        talla,
+                        gluc,
+                        ins,
+                        anonimizar_texto(resumen),
+                        st.session_state.get("ultimo_soap", ""),
+                    ),
+                )
+                conn.commit()
+                conn.close()
+                st.success("Consulta guardada en la base de datos.")
+
+    with tab_lab:
+        st.subheader("Extracción Estructurada de Laboratorios (PDF o Imagen)")
+        archivo_lab = st.file_uploader("Subí el estudio bioquímico/hormonal (sin datos personales)", type=["pdf", "png", "jpg", "jpeg"])
+        if archivo_lab and st.button("Analizar Laboratorio con IA", type="primary"):
+            with st.spinner("Extrayendo analitos..."):
+                try:
+                    res_lab = ia_leer_laboratorio(api_key, modelo_ia, archivo_lab.read(), archivo_lab.type)
+                    st.write(f"**Fecha detectada:** {res_lab.fecha_estudio}")
+                    if res_lab.parametros:
+                        st.dataframe([p.model_dump() for p in res_lab.parametros], use_container_width=True)
+                    if res_lab.alertas_ejes:
+                        st.markdown("**Alertas / Observaciones de ejes:**")
+                        for a in res_lab.alertas_ejes:
+                            st.warning(a)
+                except Exception as e:
+                    st.error(f"Error al procesar laboratorio: {e}")
+
+
+# ==========================================
+# 3. CALCULADORA ENDOCRINA
+# ==========================================
+elif seccion == "💊 Calculadora Endocrina":
+    st.title("💊 Calculadora Endocrina")
+
+    calc_tipo = st.selectbox(
+        "Seleccionar cálculo",
+        [
+            "IMC y HOMA-IR",
+            "Corrección de Calcio Sérico por Albúmina",
+            "Requerimiento Estimado de Levotiroxina (1.6 mcg/kg)",
+        ],
+    )
+
+    if calc_tipo == "IMC y HOMA-IR":
+        c1, c2 = st.columns(2)
+        peso = c1.number_input("Peso (kg)", min_value=1.0, max_value=300.0, value=75.0, step=0.5)
+        talla = c2.number_input("Talla (cm)", min_value=50.0, max_value=230.0, value=168.0, step=1.0)
+        c3, c4 = st.columns(2)
+        gluc = c3.number_input("Glucemia en ayunas (mg/dL)", min_value=0.0, max_value=600.0, value=95.0, step=1.0)
+        ins = c4.number_input("Insulina basal (µUI/mL)", min_value=0.0, max_value=300.0, value=10.0, step=0.5)
+
+        imc = peso / ((talla / 100) ** 2)
+        homa = (gluc * ins) / 405 if (gluc > 0 and ins > 0) else 0.0
+        m1, m2 = st.columns(2)
+        m1.metric("IMC", f"{imc:.2f} kg/m²")
+        m2.metric("HOMA-IR", f"{homa:.2f}")
+
+    elif calc_tipo == "Corrección de Calcio Sérico por Albúmina":
+        c1, c2 = st.columns(2)
+        ca_total = c1.number_input("Calcio total sérico (mg/dL)", min_value=1.0, max_value=25.0, value=8.8, step=0.1)
+        albumina = c2.number_input("Albúmina sérica (g/dL)", min_value=0.5, max_value=8.0, value=3.2, step=0.1)
+        ca_corr = ca_total + 0.8 * (4.0 - albumina)
+        st.metric("Calcio corregido", f"{ca_corr:.2f} mg/dL")
+
+    elif calc_tipo == "Requerimiento Estimado de Levotiroxina (1.6 mcg/kg)":
+        peso_lt4 = st.number_input("Peso corporal (kg)", min_value=10.0, max_value=250.0, value=70.0, step=0.5)
+        dosis_est = peso_lt4 * 1.6
+        st.metric("Dosis plena estimada (~1.6 mcg/kg/día)", f"{dosis_est:.1f} mcg/día")
+        st.caption("Ajustar siempre según edad, función cardiovascular, embarazo o etiología del hipotiroidismo.")
+
+
+# ==========================================
+# 4. EVALUACIÓN TI-RADS TIROIDEA
+# ==========================================
+elif seccion == "🔬 Evaluación TI-RADS Tiroidea":
+    st.title("🔬 Evaluación TI-RADS Tiroidea (ACR)")
+
+    defaults_tirads = {
+        "tr_eco_idx": 1,
+        "tr_forma_idx": 0,
+        "tr_marg_idx": 0,
+        "tr_focos_idx": 0,
+        "tr_tam_mm": 12.0,
+    }
+    for k, v in defaults_tirads.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+    with st.expander("🤖 Asistente IA: Sugerir criterios ACR TI-RADS desde informe ecográfico"):
+        txt_eco = st.text_area("Pegá el texto del informe ecográfico (sin datos personales)", height=100)
+        arch_eco = st.file_uploader("O subí PDF / imagen del informe", type=["pdf", "png", "jpg", "jpeg"])
+        if st.button("Analizar Informe con IA"):
+            try:
+                sug = ia_sugerir_tirads(
+                    api_key=api_key,
+                    modelo=modelo_ia,
+                    texto_eco=txt_eco,
+                    archivo_bytes=arch_eco.read() if arch_eco else None,
+                    mime_type=arch_eco.type if arch_eco else None,
+                )
+                st.session_state["tr_eco_idx"] = max(0, min(3, sug.ecogenicidad_idx))
+                st.session_state["tr_forma_idx"] = max(0, min(1, sug.forma_idx))
+                st.session_state["tr_marg_idx"] = max(0, min(3, sug.margenes_idx))
+                st.session_state["tr_focos_idx"] = max(0, min(3, sug.focos_idx))
+                if sug.tamano_mm_detectado:
+                    st.session_state["tr_tam_mm"] = float(sug.tamano_mm_detectado)
+                st.success("Criterios sugeridos aplicados. Revisalos antes de confirmar.")
+                st.info(sug.justificacion)
+                st.rerun()
+            except Exception as e:
+                st.error(f"No se pudo analizar el informe: {e}")
+
+    col_form, col_res = st.columns([1.3, 1])
+
+    with col_form:
+        conn = get_conn()
+        codigos_pac = [r[0] for r in conn.execute("SELECT codigo FROM pacientes ORDER BY codigo").fetchall()]
+        conn.close()
+        cod_tir = st.selectbox("Paciente asociado (opcional)", [""] + codigos_pac)
+
+        st.markdown("### 1. Composición")
+        st.radio(
+            "Composición",
+            ["Quístico o casi quístico (+0 pts)", "Espongiforme (+0 pts)", "Mixto quístico y sólido (+1 pt)", "Sólido o casi sólido (+2 pts)"],
+            index=3,
+            key="tr_comp_radio",
         )
+
+        st.markdown("### 2. Ecogenicidad")
+        opc_eco = [
+            ("Anecogénico (+0 pts)", 0),
+            ("Hiperecogénico o Isoecogénico (+1 pt)", 1),
+            ("Hipoecogénico (+2 pts)", 2),
+            ("Muy hipoecogénico (+3 pts)", 3),
+        ]
+        sel_eco = st.radio("Ecogenicidad", [o[0] for o in opc_eco], index=st.session_state["tr_eco_idx"])
+        pts_eco = dict(opc_eco)[sel_eco]
+
+        st.markdown("### 3. Forma")
+        opc_forma = [
+            ("Más ancho que alto (+0 pts)", 0),
+            ("Más alto que ancho (+3 pts)", 3),
+        ]
+        sel_forma = st.radio("Forma", [o[0] for o in opc_forma], index=st.session_state["tr_forma_idx"])
+        pts_forma = dict(opc_forma)[sel_forma]
+
+        st.markdown("### 4. Márgenes")
+        opc_marg = [
+            ("Liso (+0 pts)", 0),
+            ("Indefinido (+0 pts)", 0),
+            ("Lobulado e irregular (+2 pts)", 2),
+            ("Extensión extratiroidea (+3 pts)", 3),
+        ]
+        sel_marg = st.radio("Márgenes", [o[0] for o in opc_marg], index=st.session_state["tr_marg_idx"])
+        pts_marg = dict(opc_marg)[sel_marg]
+
+        st.markdown("### 5. Focos Ecogénicos")
+        opc_focos = [
+            ("Ninguno / Cola de cometa (+0 pts)", 0),
+            ("Macrocalcificaciones (+1 pt)", 1),
+            ("Calcificaciones periféricas en cáscara (+2 pts)", 2),
+            ("Focos puntiformes ecogénicos (+3 pts)", 3),
+        ]
+        sel_focos = st.radio("Focos Ecogénicos", [o[0] for o in opc_focos], index=st.session_state["tr_focos_idx"])
+        pts_focos = dict(opc_focos)[sel_focos]
+
+        tam_mm = st.number_input("Tamaño mayor del nódulo (mm)", min_value=0.0, max_value=150.0, value=float(st.session_state["tr_tam_mm"]), step=0.5)
+
+    with col_res:
+        st.subheader("Resultado ACR TI-RADS")
+        total_pts, categoria, umbral_paaf, paaf_ind, conducta = calcular_tirads_acr(
+            pts_eco, pts_forma, pts_marg, pts_focos, tam_mm
+        )
+
+        st.metric("Puntaje total", f"{total_pts} pts")
+        st.markdown(f"### {categoria}")
+        st.write(conducta)
+
+        if umbral_paaf is not None:
+            st.write(f"**Umbral de PAAF ACR:** >= {umbral_paaf:.0f} mm")
+            if paaf_ind is True:
+                st.warning(f"Nódulo de {tam_mm} mm alcanza o supera el umbral de {umbral_paaf:.0f} mm para considerar PAAF.")
+            elif paaf_ind is False:
+                st.info(f"Nódulo de {tam_mm} mm por debajo del umbral de PAAF ({umbral_paaf:.0f} mm).")
+
+        if st.button("Guardar Evaluación TI-RADS", type="primary", use_container_width=True):
+            detalle = {
+                "ecogenicidad": sel_eco,
+                "forma": sel_forma,
+                "margenes": sel_marg,
+                "focos": sel_focos,
+            }
+            conn = get_conn()
+            cur = conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO evaluaciones_tirads (codigo_paciente, fecha, tamano_mm, puntos_total, categoria_tirads, conducta_sugerida, detalle_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cod_tir if cod_tir else None,
+                    datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    tam_mm,
+                    total_pts,
+                    categoria,
+                    conducta,
+                    json.dumps(detalle, ensure_ascii=False),
+                ),
+            )
+            conn.commit()
+            conn.close()
+            st.success("Evaluación TI-RADS guardada.")
+
+
+# ==========================================
+# 5. IMPORTAR / EXPORTAR DATOS
+# ==========================================
+elif seccion == "📁 Importar / Exportar Datos":
+    st.title("📁 Importar / Exportar Datos")
+
+    conn = get_conn()
+    df_p = pd.read_sql_query("SELECT * FROM pacientes", conn)
+    df_c = pd.read_sql_query("SELECT * FROM consultas", conn)
+    df_t = pd.read_sql_query("SELECT * FROM evaluaciones_tirads", conn)
+    conn.close()
+
+    st.subheader("Exportar tablas a CSV")
+    e1, e2, e3 = st.columns(3)
+    e1.download_button("Descargar Pacientes (CSV)", df_p.to_csv(index=False).encode("utf-8"), "pacientes.csv", "text/csv", use_container_width=True)
+    e2.download_button("Descargar Consultas (CSV)", df_c.to_csv(index=False).encode("utf-8"), "consultas.csv", "text/csv", use_container_width=True)
+    e3.download_button("Descargar TI-RADS (CSV)", df_t.to_csv(index=False).encode("utf-8"), "tirads.csv", "text/csv", use_container_width=True)
+
+    st.divider()
+    st.subheader("Importar Pacientes desde CSV")
+    st.caption("Columnas esperadas: `codigo, edad, sexo, diagnostico_principal, medicacion_actual, notas_base`")
+    archivo_imp = st.file_uploader("Seleccionar CSV de pacientes", type=["csv"])
+    if archivo_imp and st.button("Importar CSV", type="primary"):
+        try:
+            df_imp = pd.read_csv(archivo_imp)
+            requeridas = {"codigo"}
+            if not requeridas.issubset(set(df_imp.columns)):
+                st.error("El CSV debe incluir al menos la columna `codigo`.")
+            else:
+                conn = get_conn()
+                cur = conn.cursor()
+                for _, row in df_imp.iterrows():
+                    cur.execute(
+                        """
+                        INSERT INTO pacientes (codigo, edad, sexo, diagnostico_principal, medicacion_actual, notas_base, creado_en)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(codigo) DO UPDATE SET
+                            edad=excluded.edad,
+                            sexo=excluded.sexo,
+                            diagnostico_principal=excluded.diagnostico_principal,
+                            medicacion_actual=excluded.medicacion_actual,
+                            notas_base=excluded.notas_base
+                        """,
+                        (
+                            str(row.get("codigo", "")).strip(),
+                            int(row["edad"]) if pd.notna(row.get("edad")) else None,
+                            str(row.get("sexo", "")),
+                            str(row.get("diagnostico_principal", "")),
+                            str(row.get("medicacion_actual", "")),
+                            str(row.get("notas_base", "")),
+                            datetime.now().strftime("%Y-%m-%d %H:%M"),
+                        ),
+                    )
+                conn.commit()
+                conn.close()
+                st.success(f"Se procesaron {len(df_imp)} filas de pacientes.")
+        except Exception as e:
+            st.error(f"Error al importar CSV: {e}")
